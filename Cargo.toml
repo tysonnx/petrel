@@ -1,0 +1,23 @@
+[package]
+name = "petrel"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "zero-dependency vector search in rust. hnsw and ivf-pq with avx2 kernels, a c abi and a python package."
+license = "MIT"
+repository = "https://github.com/tysonnx/petrel"
+readme = "README.md"
+keywords = ["ann", "vector-search", "hnsw", "product-quantization", "simd"]
+categories = ["algorithms", "data-structures"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false

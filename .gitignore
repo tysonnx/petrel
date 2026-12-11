@@ -1,0 +1,14 @@
+/target
+/.venv
+__pycache__/
+*.egg-info/
+/build
+/dist
+.pytest_cache/
+bench/data/
+*.petrel
+*.petrel.tmp
+python/petrel/*.dll
+python/petrel/*.so
+python/petrel/*.dylib
+bench/results/*.json
