@@ -72,6 +72,19 @@ def _path(path):
     return p.encode("utf-8") if isinstance(p, str) else p
 
 
+def _ids(x, what, allow_negative=False):
+    a = np.ascontiguousarray(x, dtype=np.int64).reshape(-1)
+    if np.ndim(x) > 1:
+        raise ValueError(f"{what} must be 1-d")
+    if not allow_negative and len(a) and a.min() < 0:
+        raise ValueError(f"{what} must be >= 0")
+    return a
+
+
+def _i64p(a):
+    return a.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+
+
 def _f32p(a):
     return a.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
@@ -145,12 +158,39 @@ class Index:
         a = self._rows(x, "training data")
         _check(lib.petrel_train(self._handle, _f32p(a), a.shape[0]))
 
-    def add(self, x):
-        """append vectors. their ids continue from len(self)."""
-        a = self._rows(x, "data")
-        _check(lib.petrel_add(self._handle, _f32p(a), a.shape[0]))
+    def add(self, x, ids=None):
+        """append vectors.
 
-    def _search(self, q, k, params):
+        ids: optional int64 >= 0, one per row, not already in the index.
+        without them, ids continue from one past the largest id used so far
+        (so 0, 1, 2, ... if you never pass any). if anything is invalid,
+        nothing is added.
+        """
+        a = self._rows(x, "data")
+        if ids is None:
+            _check(lib.petrel_add(self._handle, _f32p(a), a.shape[0]))
+            return
+        i = _ids(ids, "ids")
+        if len(i) != a.shape[0]:
+            raise ValueError(f"got {len(i)} ids for {a.shape[0]} vectors")
+        _check(lib.petrel_add_with_ids(self._handle, _f32p(a), _i64p(i), a.shape[0]))
+
+    def remove(self, ids):
+        """remove vectors by id. returns how many were present.
+
+        removed vectors stop showing up in results right away. their memory is
+        reclaimed only by rebuilding. adding an id again after removing it is
+        how you update a vector.
+        """
+        i = _ids(ids, "ids")
+        removed = ctypes.c_uint64()
+        _check(lib.petrel_remove(self._handle, _i64p(i), len(i), ctypes.byref(removed)))
+        return int(removed.value)
+
+    def __contains__(self, id):
+        return bool(lib.petrel_contains(self._handle, int(id)))
+
+    def _search(self, q, k, params, filter):
         if k < 0:
             raise ValueError("k must be >= 0")
         single = np.ndim(q) == 1
@@ -158,24 +198,32 @@ class Index:
         nq = a.shape[0]
         scores = np.empty((nq, k), dtype=np.float32)
         ids = np.empty((nq, k), dtype=np.int64)
+        allow, n_allow = None, 0
+        if filter is not None:
+            f = _ids(filter, "filter", allow_negative=True)
+            # keep a non-null pointer even for an empty filter: empty means "allow nothing".
+            allow, n_allow = _i64p(f if len(f) else np.zeros(1, dtype=np.int64)), len(f)
         # ctypes drops the gil for the call, so python threads can search in parallel.
         _check(
-            lib.petrel_search(
+            lib.petrel_search_filtered(
                 self._handle,
                 _f32p(a),
                 nq,
                 k,
                 ctypes.byref(params) if params is not None else None,
+                allow,
+                n_allow,
                 _f32p(scores),
-                ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                _i64p(ids),
             )
         )
         if single:
             return scores[0], ids[0]
         return scores, ids
 
-    def search(self, q, k=10):
-        return self._search(q, k, None)
+    def search(self, q, k=10, filter=None):
+        """k nearest neighbors. filter: optional ids; only those can be returned."""
+        return self._search(q, k, None, filter)
 
     def save(self, path):
         """write to disk. the file is checksummed and written atomically."""
@@ -204,16 +252,20 @@ class HNSW(Index):
         _check(lib.petrel_hnsw_new(dim, _metric(metric), m, ef_construction, seed, ctypes.byref(h)))
         super().__init__(h)
 
-    def search(self, q, k=10, ef=64):
-        """ef is the search-time candidate list size; raise it for recall."""
-        return self._search(q, k, _native.SearchParams(ef, 0, 0))
+    def search(self, q, k=10, ef=64, filter=None):
+        """ef is the search-time candidate list size; raise it for recall.
+
+        with a filter, the graph is still walked through filtered-out nodes,
+        and a filter that keeps few vectors switches to an exact scan of them.
+        """
+        return self._search(q, k, _native.SearchParams(ef, 0, 0), filter)
 
 
 class IVFPQ(Index):
     """inverted file + product quantization. needs train() before add().
 
-    dim must be divisible by m. each vector costs m bytes plus a 4-byte id,
-    or dim * 4 more with keep_vectors=True (which enables rerank).
+    dim must be divisible by m. each vector costs m bytes plus a 4-byte slot
+    number, or dim * 4 more with keep_vectors=True (which enables rerank).
     """
 
     def __init__(self, dim, nlist=1024, m=16, metric="l2", keep_vectors=False, seed=0):
@@ -221,9 +273,9 @@ class IVFPQ(Index):
         _check(lib.petrel_ivfpq_new(dim, _metric(metric), nlist, m, int(keep_vectors), seed, ctypes.byref(h)))
         super().__init__(h)
 
-    def search(self, q, k=10, nprobe=16, rerank=0):
+    def search(self, q, k=10, nprobe=16, rerank=0, filter=None):
         """nprobe = cells to scan. rerank = re-score k * rerank candidates exactly."""
-        return self._search(q, k, _native.SearchParams(0, nprobe, rerank))
+        return self._search(q, k, _native.SearchParams(0, nprobe, rerank), filter)
 
 
 _KINDS = {1: Flat, 2: HNSW, 3: IVFPQ}

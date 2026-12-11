@@ -195,3 +195,78 @@ def test_module_info():
     petrel.set_num_threads(0)
     assert petrel.num_threads() >= 1
     assert old >= 1
+
+
+INDEXES = [
+    lambda: petrel.Flat(32),
+    lambda: petrel.HNSW(32, m=12, ef_construction=64),
+    lambda: petrel.IVFPQ(32, nlist=16, m=8, keep_vectors=True),
+]
+
+
+@pytest.mark.parametrize("make", INDEXES)
+def test_custom_ids_remove_and_readd(data, make):
+    x, q = data
+    ix = make()
+    ix.train(x)
+    ids = np.arange(len(x)) * 10 + 5
+    ix.add(x, ids=ids)
+    _, got = ix.search(x[7], k=1, **_wide(ix))
+    assert got[0] == 75
+    assert 75 in ix and 7 not in ix
+
+    assert ix.remove([75, 85, 123456]) == 2
+    assert len(ix) == len(x) - 2 and 75 not in ix
+    _, got = ix.search(x[7], k=5, **_wide(ix))
+    assert 75 not in got and 85 not in got
+
+    ix.add(x[7:8], ids=[75])  # put it back: this is how an update works
+    assert ix.search(x[7], k=1, **_wide(ix))[1][0] == 75
+
+    with pytest.raises(ValueError, match="already"):
+        ix.add(x[:1], ids=[5])
+    with pytest.raises(ValueError):
+        ix.add(x[:2], ids=[1])
+    with pytest.raises(ValueError):
+        ix.add(x[:1], ids=[-3])
+
+
+def _wide(ix):
+    if isinstance(ix, petrel.HNSW):
+        return {"ef": 200}
+    if isinstance(ix, petrel.IVFPQ):
+        return {"nprobe": 16, "rerank": 20}
+    return {}
+
+
+@pytest.mark.parametrize("make", INDEXES)
+@pytest.mark.parametrize("keep_every", [3, 211])
+def test_filter_only_returns_allowed_ids(data, make, keep_every):
+    x, q = data
+    ix = make()
+    ix.train(x)
+    ix.add(x)
+    allowed = np.arange(0, len(x), keep_every)
+    _, ids = ix.search(q, k=10, filter=allowed, **_wide(ix))
+    assert np.isin(ids[ids >= 0], allowed).all()
+    want = allowed[brute(x[allowed], q, 10, "l2")]
+    assert recall(ids, want) > 0.9
+
+
+def test_empty_filter_allows_nothing(data):
+    x, q = data
+    ix = petrel.Flat(32)
+    ix.add(x)
+    _, ids = ix.search(q[:2], k=3, filter=[])
+    assert (ids == -1).all()
+
+
+def test_ids_and_deletes_survive_save_load(tmp_path, data):
+    x, q = data
+    ix = petrel.HNSW(32, m=12, ef_construction=64)
+    ix.add(x, ids=np.arange(len(x)) + 1000)
+    ix.remove(np.arange(1000, 1100))
+    ix.save(tmp_path / "ix.petrel")
+    back = petrel.load(tmp_path / "ix.petrel")
+    assert len(back) == len(x) - 100 and 1050 not in back and 1200 in back
+    np.testing.assert_array_equal(back.search(q, 10)[1], ix.search(q, 10)[1])
