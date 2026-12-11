@@ -38,7 +38,12 @@ except ImportError:
 
 HNSW_M, HNSW_EFC = 16, 200
 EF_SWEEP = [16, 32, 64, 128, 256, 512]
-IVF_NLIST, IVF_M = 1024, 16
+IVF_NLIST = 1024
+
+
+def ivf_m(d):
+    """pq bytes per vector: 16 if it divides dim, else the closest divisor."""
+    return min((m for m in range(1, d + 1) if d % m == 0), key=lambda m: (abs(m - 16), m))
 NPROBE_SWEEP = [4, 8, 16, 32, 64, 128]
 
 
@@ -117,7 +122,7 @@ def _petrel_hnsw(x, metric):
 
 
 def _petrel_ivfpq(x, metric):
-    ix = petrel.IVFPQ(x.shape[1], nlist=IVF_NLIST, m=IVF_M, metric=metric, keep_vectors=True)
+    ix = petrel.IVFPQ(x.shape[1], nlist=IVF_NLIST, m=ivf_m(x.shape[1]), metric=metric, keep_vectors=True)
     ix.train(x)
     ix.add(x)
     return ix
@@ -148,7 +153,7 @@ def run_faiss(x, q, gt, metric, k, indexes):
     if "ivfpq" in indexes:
         def mk():
             quant = faiss.IndexFlat(d, fm)
-            ix = faiss.IndexIVFPQ(quant, d, IVF_NLIST, IVF_M, 8, fm)
+            ix = faiss.IndexIVFPQ(quant, d, IVF_NLIST, ivf_m(d), 8, fm)
             ix.train(x)
             ix.add(x)
             return ix
@@ -220,7 +225,7 @@ def main():
     if faiss is not None:
         faiss.omp_set_num_threads(args.threads)
     print(f"{args.dataset}: {len(x):,} x {x.shape[1]}, {len(q):,} queries, {metric}, "
-          f"{args.threads} threads, petrel kernels {petrel.simd()}", flush=True)
+          f"{args.threads} threads, petrel kernels {petrel.simd()}, ivf-pq m={ivf_m(x.shape[1])}", flush=True)
 
     rows = []
     if "petrel" in libs:
