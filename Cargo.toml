@@ -1,6 +1,6 @@
 [package]
 name = "petrel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "zero-dependency vector search in rust. hnsw and ivf-pq with avx2 kernels, a c abi and a python package."

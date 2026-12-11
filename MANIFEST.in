@@ -1,0 +1,4 @@
+# the sdist has to carry the rust sources, or `pip install` from it can't build.
+include Cargo.toml Cargo.lock LICENSE README.md
+recursive-include src *.rs
+recursive-include include *.h
