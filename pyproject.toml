@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "petrel"
+version = "0.1.0"
+description = "vector search (hnsw, ivf-pq) with a zero-dependency rust core"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+bench = ["h5py>=3"]
+
+[project.urls]
+source = "https://github.com/tysonnx/petrel"
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+packages = ["petrel"]
+
+[tool.pytest.ini_options]
+testpaths = ["python/tests"]
+pythonpath = ["python"]
