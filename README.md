@@ -22,7 +22,7 @@ kestrel and kvpage are about serving the model. petrel is the retrieval half: gi
 
 ## numbers
 
-sift1m: 1m x 128 float vectors, 10k queries, l2, recall@10 against the dataset's ground truth. ryzen 7 7730u laptop (8c/16t, 15 w), 16 threads, windows 11. every library gets the same data, threads and build parameters. qps is all 10k queries as one batch, best of 3. full tables in [bench/results/](bench/results/).
+two datasets from [ann-benchmarks](https://github.com/erikbern/ann-benchmarks). sift1m: 1m x 128 float vectors, 10k queries, l2, recall@10 against the dataset's ground truth. ryzen 7 7730u laptop (8c/16t, 15 w), 16 threads, windows 11. every library gets the same data, threads and build parameters. qps is all 10k queries as one batch, best of 3. full tables in [bench/results/](bench/results/).
 
 **hnsw** (m=16, ef_construction=200)
 
@@ -57,6 +57,20 @@ sift1m: 1m x 128 float vectors, 10k queries, l2, recall@10 against the dataset's
 - **36 mb instead of 488 mb** of raw floats (16 mb codes, 4 mb ids, 16 mb precomputed tables).
 - pq on its own tops out around 0.57 recall@10 on sift, in both libraries. that's the quantizer, not the code. `rerank=10` re-scores 100 candidates against the raw vectors and gets 0.963 at nprobe=32, at the cost of keeping those vectors (524 mb).
 
+**glove-100** (1.18m x 100, cosine, same machine and settings, ivf-pq m=20). a harder dataset where the gap to hnswlib closes:
+
+| ef | petrel | | faiss | | hnswlib | |
+|---:|---:|---:|---:|---:|---:|---:|
+| | recall | qps | recall | qps | recall | qps |
+| 64 | 0.762 | **21,001** | 0.764 | 17,974 | 0.761 | 20,914 |
+| 128 | 0.831 | **12,371** | 0.832 | 9,526 | 0.832 | 11,812 |
+| 512 | 0.925 | **3,658** | 0.921 | 2,679 | 0.926 | 3,459 |
+| build | | **142.5 s** | | 214.7 s | | 166.7 s |
+
+- basically tied with hnswlib on search (1.0–1.06x), 1.2–1.4x faster than faiss, and the fastest build of the three. recall at each `ef` matches within 0.004.
+- i haven't pinned down why the sift lead doesn't carry over. glove needs much longer graph walks for the same recall, so more of the time is cache misses that every implementation pays the same.
+- ivf-pq: 1.04–1.44x faiss's qps at the same or slightly better recall. full table in [bench/results/glove100.md](bench/results/glove100.md).
+
 **simd.** avx2+fma vs the scalar path: flat scan 2.3x, hnsw search 1.1x, hnsw build 1.18x. graph search mostly waits on memory, which is why it got software prefetch (+5–14% qps) rather than a fancier kernel.
 
 reproduce:
@@ -66,6 +80,7 @@ curl -o bench/data/sift-128-euclidean.hdf5 http://ann-benchmarks.com/sift-128-eu
 pip install numpy h5py faiss-cpu hnswlib
 cargo build --release
 python bench/bench.py --dataset sift-128-euclidean
+python bench/bench.py --dataset glove-100-angular   # after downloading glove-100-angular.hdf5 the same way
 python bench/latency.py
 ```
 
@@ -83,7 +98,11 @@ the build is parallel. links are `AtomicU32`, every node has a mutex, and at mos
 
 **flat** ([src/flat.rs](src/flat.rs)). exact scan, but each worker takes 32 queries and walks the data in 256 kb blocks, scanning every query against a block before moving on. each block comes from dram once per 32 queries instead of once per query.
 
-**file format** ([src/io.rs](src/io.rs)). `PTRL | version | kind | payload | crc32`, little endian. written to `path.tmp` then renamed, so a crash mid-save leaves the old file. on load the crc is checked first, every length is bounds-checked before allocating, and every graph link and list id is range-checked, so a corrupt file is an error, not an out-of-bounds read later.
+**ids and deletes** ([src/lib.rs](src/lib.rs), [src/bitset.rs](src/bitset.rs)). every index stores vectors in slots `0..n`. if you never pass ids, slot = id and nothing extra is kept. the first time you pass ids that don't line up with slots, the index builds a slot -> id array and an id -> slot hash map (about 24 bytes per vector). `remove` clears a bit in a live bitset; the vector stays in place and hnsw keeps routing through it, so graph quality doesn't degrade, it just never shows up in results. memory comes back only when you rebuild.
+
+**filtered search.** a filter becomes a bitset over slots. hnsw walks the graph as usual but only lets allowed nodes into the result list, so it can pass through filtered-out regions to reach allowed ones. that works well when a decent share of the index is allowed and badly when almost nothing is: the walk has to visit lots of nodes to find a few allowed ones. below `32 * sqrt(n)` allowed ids (about 32k at n=1m) petrel skips the index and scans the allowed vectors exactly, which is both faster there and exact. the threshold comes from measuring both paths on sift ([bench/results/filters.md](bench/results/filters.md)): at 1k allowed out of 1m, the scan does 74.6k qps and the graph walk 78.
+
+**file format** ([src/io.rs](src/io.rs)). `PTRL | version | kind | payload | ids | crc32`, little endian. the ids section (version 2) holds the custom id table and live bitset if there are any; version 1 files still load. written to `path.tmp` then renamed, so a crash mid-save leaves the old file. on load the crc is checked first, every length is bounds-checked before allocating, and every graph link and list id is range-checked, so a corrupt file is an error, not an out-of-bounds read later.
 
 **c abi** ([src/ffi.rs](src/ffi.rs), [include/petrel.h](include/petrel.h)). opaque handles, integer status codes, `petrel_last_error()` per thread, `catch_unwind` on every entry point so a panic becomes `PETREL_ERR_PANIC` instead of unwinding into c or python. searches on one index are safe from many threads at once.
 
@@ -92,7 +111,8 @@ the build is parallel. links are `AtomicU32`, every node has a mutex, and at mos
 python:
 
 ```sh
-pip install .            # runs cargo build --release and bundles the library
+pip install petrel-ann   # wheels for linux x86_64/arm64, windows x64, mac arm64. import name is petrel
+pip install .            # from a checkout: runs cargo build --release and bundles the library
 ```
 
 ```python
@@ -112,9 +132,22 @@ pq.add(x)
 scores, ids = pq.search(x[:5], k=10, nprobe=32, rerank=10)
 ```
 
+your own ids, deletes and filters work the same on every index type:
+
+```python
+ix = petrel.HNSW(dim=128)
+ix.add(x, ids=doc_ids)                      # any int64 >= 0, unique
+ix.remove([17, 42])                         # returns how many were there
+42 in ix                                    # False
+ix.add(new_vec, ids=[42])                   # re-adding an id is how you update it
+scores, ids = ix.search(q, k=10, filter=allowed_ids)  # only ids in allowed_ids come back
+```
+
+ids you pass are what search returns, and they survive `save` / `load`. without `ids=` they count up from 0, and the index keeps no id table at all. a filter is a list or array of ids; unknown ids in it are ignored, and an empty filter returns nothing.
+
 metrics: `"l2"` (scores are squared distance, lower is better), `"ip"` and `"cosine"` (scores are similarity, higher is better). rows with fewer than `k` results are padded with id `-1`. `petrel.set_num_threads(n)` caps the threads per call.
 
-rust: `petrel::Index::{Flat, Hnsw, IvfPq}` with `add`, `train`, `search`, `save`, `load`.
+rust: `petrel::Index::{flat, hnsw, ivfpq}` with `add`, `add_with_ids`, `remove`, `train`, `search`, `search_filtered`, `save`, `load`.
 
 c / c++:
 
@@ -130,21 +163,22 @@ zig c++ -std=c++17 -O2 -target x86_64-windows-gnu -Iinclude examples/cpp/search.
 ## test
 
 ```sh
-cargo test --release                        # 38 tests: kernels, k-means, pq, graph invariants, recall, file corruption, c abi
+cargo test --release                        # 49 tests: kernels, k-means, pq, graph invariants, recall, ids, deletes, filters, file corruption, c abi
 PETREL_FORCE_SCALAR=1 cargo test --release  # same, without avx2
-cargo build --release && pytest             # 18 tests: numpy parity, recall, save/load, threads, errors
+cargo build --release && pytest             # 29 tests: numpy parity, recall, ids, filters, save/load, threads, errors
 ```
 
 ci runs both on linux, windows and macos (arm, so the scalar path gets real coverage), plus the c++ example.
 
 ## limits
 
-- no deletes. hnsw would need tombstones and a repair pass; ivf-pq could do it cheaply but i haven't needed it.
-- ids are insertion order. keep your own id array if you need external ids.
+- deletes are tombstones. removed vectors keep their memory (and hnsw keeps using them for routing) until you rebuild the index.
+- filters are id lists, not metadata queries. keep your metadata elsewhere and turn the query into ids.
 - one index has to fit in ram, no mmap yet.
 - hnsw build is not bit-for-bit deterministic with more than one thread (insert order races). `set_num_threads(1)` makes it deterministic.
 - ivf-pq uses 8-bit codes only (256 centroids per subspace), and `dim` must be divisible by `m`.
 - no gpu path. faiss-gpu exists if you need it.
+- no wheels for intel macs or musl linux yet. `pip install petrel-ann` falls back to building from source there, which needs rust 1.88+.
 
 ## layout
 
@@ -155,6 +189,8 @@ src/ivfpq.rs      inverted file + pq
 src/pq.rs         product quantizer, adc
 src/kmeans.rs     k-means++ / lloyd
 src/flat.rs       exact search
+src/bitset.rs     live / filter bitsets
+src/lib.rs        Index: ids, deletes, filters, save/load
 src/io.rs         file format, crc32
 src/ffi.rs        c abi
 src/par.rs        work sharing on std::thread::scope
