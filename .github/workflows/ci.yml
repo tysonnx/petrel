@@ -1,0 +1,58 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+        if: matrix.os == 'ubuntu-latest'
+      - run: cargo clippy --release --all-targets -- -D warnings
+      - run: cargo test --release
+      # the avx2 kernels are the default on x86; make sure the fallback stays correct too.
+      - run: cargo test --release
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          PETREL_FORCE_SCALAR: "1"
+
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --release --lib
+      - run: pip install numpy pytest
+      - run: pytest -q
+      - name: wheel builds and imports outside the repo
+        shell: bash
+        run: |
+          pip install .
+          cd "$RUNNER_TEMP"
+          python -c "import petrel, numpy as np; ix = petrel.Flat(4); ix.add(np.eye(4)); print(petrel.__version__, petrel.simd(), ix.search(np.eye(4)[0], 2))"
+
+  cpp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --lib
+      - run: g++ -std=c++17 -O2 -Wall -Wextra -Iinclude examples/cpp/search.cpp -Ltarget/release -lpetrel -o search
+      - run: LD_LIBRARY_PATH=target/release ./search
