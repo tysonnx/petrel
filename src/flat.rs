@@ -1,6 +1,7 @@
 //! exact search. scans everything; it's the ground truth the other indexes
 //! are measured against, and honestly the right choice below ~50k vectors.
 
+use crate::bitset::Bitset;
 use crate::distance::{normalize_rows, Metric, Space};
 use crate::error::Result;
 use crate::io::{Reader, Writer};
@@ -49,7 +50,7 @@ impl Flat {
     /// enough to stay in l2, and every query in the group scans a block before
     /// moving on, so each block comes from dram once per group instead of
     /// once per query. that turns a bandwidth-bound loop into a compute-bound one.
-    pub fn search_block(&self, qs: &[f32], k: usize) -> Vec<Vec<Neighbor>> {
+    pub fn search_block(&self, qs: &[f32], k: usize, allow: Option<&Bitset>) -> Vec<Vec<Neighbor>> {
         const BLOCK_BYTES: usize = 256 * 1024;
         let d = self.d;
         let rows_per_block = (BLOCK_BYTES / (d * 4)).max(1);
@@ -59,6 +60,9 @@ impl Flat {
             for (q, top) in qs.chunks_exact(d).zip(tops.iter_mut()) {
                 let mut thr = top.threshold();
                 for (r, row) in block.chunks_exact(d).enumerate() {
+                    if allow.is_some_and(|a| !a.get(base + r)) {
+                        continue;
+                    }
                     let dd = self.space.dist(q, row);
                     if dd < thr {
                         top.push(dd, (base + r) as u32);
@@ -68,6 +72,11 @@ impl Flat {
             }
         }
         tops.into_iter().map(TopK::into_sorted).collect()
+    }
+
+    #[inline]
+    pub(crate) fn vec(&self, i: u32) -> &[f32] {
+        &self.data[i as usize * self.d..][..self.d]
     }
 
     pub fn memory_bytes(&self) -> usize {

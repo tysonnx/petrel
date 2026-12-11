@@ -1,7 +1,7 @@
 //! on-disk format.
 //!
 //! ```text
-//! "PTRL" | version u32 | kind u8 | payload ... | crc32 u32
+//! "PTRL" | version u32 | kind u8 | index payload | ids (v2+) | crc32 u32
 //! ```
 //!
 //! little endian throughout. the crc covers every byte before it, so a torn
@@ -12,7 +12,10 @@ use crate::error::{Error, Result};
 use std::path::Path;
 
 pub const MAGIC: &[u8; 4] = b"PTRL";
-pub const VERSION: u32 = 1;
+/// v1: index only, ids were implicit 0..n. v2 adds external ids and deletes.
+/// v1 files still load.
+pub const VERSION: u32 = 2;
+pub const MIN_VERSION: u32 = 1;
 
 pub struct Writer {
     buf: Vec<u8>,
@@ -60,6 +63,14 @@ impl Writer {
         self.buf.extend_from_slice(v);
     }
 
+    pub fn u64s(&mut self, v: &[u64]) {
+        self.u64(v.len() as u64);
+        self.buf.reserve(v.len() * 8);
+        for x in v {
+            self.buf.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+
     pub fn finish(mut self) -> Vec<u8> {
         let c = crc32(&self.buf);
         self.u32(c);
@@ -73,8 +84,9 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// checks magic, version and crc, and returns the reader plus the kind byte.
-    pub fn open(data: &'a [u8]) -> Result<(Reader<'a>, u8)> {
+    /// checks magic, version and crc, and returns the reader, the kind byte
+    /// and the format version.
+    pub fn open(data: &'a [u8]) -> Result<(Reader<'a>, u8, u32)> {
         if data.len() < 4 + 4 + 1 + 4 {
             return Err(Error::Format("file too short".into()));
         }
@@ -88,11 +100,13 @@ impl<'a> Reader<'a> {
         }
         let mut r = Reader { buf: body, pos: 4 };
         let version = r.u32()?;
-        if version != VERSION {
-            return Err(Error::Format(format!("unsupported version {version}, expected {VERSION}")));
+        if !(MIN_VERSION..=VERSION).contains(&version) {
+            return Err(Error::Format(format!(
+                "unsupported version {version}, this build reads {MIN_VERSION}..={VERSION}"
+            )));
         }
         let kind = r.u8()?;
-        Ok((r, kind))
+        Ok((r, kind, version))
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -144,6 +158,12 @@ impl<'a> Reader<'a> {
     pub fn bytes(&mut self) -> Result<Vec<u8>> {
         let n = self.len(1)?;
         Ok(self.take(n)?.to_vec())
+    }
+
+    pub fn u64s(&mut self) -> Result<Vec<u64>> {
+        let n = self.len(8)?;
+        let raw = self.take(n * 8)?;
+        Ok(raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
     }
 
     pub fn expect_end(&self) -> Result<()> {
@@ -212,8 +232,8 @@ mod tests {
         w.bytes(b"hi");
         let data = w.finish();
 
-        let (mut r, kind) = Reader::open(&data).unwrap();
-        assert_eq!(kind, 7);
+        let (mut r, kind, version) = Reader::open(&data).unwrap();
+        assert_eq!((kind, version), (7, VERSION));
         assert_eq!(r.u32().unwrap(), 42);
         assert_eq!(r.f32s().unwrap(), vec![1.5, -2.0]);
         assert_eq!(r.u32s().unwrap(), vec![9, 8, 7]);
@@ -233,7 +253,7 @@ mod tests {
         let mut w = Writer::new(1);
         w.u64(u64::MAX / 2);
         let data = w.finish();
-        let (mut r, _) = Reader::open(&data).unwrap();
+        let (mut r, _, _) = Reader::open(&data).unwrap();
         assert!(r.f32s().is_err());
     }
 }

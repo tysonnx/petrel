@@ -13,6 +13,7 @@
 //!        train time (nlist * m * 256 floats, 16 mb at 1024 x 16). a probe then
 //!        costs m * 256 adds instead of m * 256 * dsub multiply-adds.
 
+use crate::bitset::Bitset;
 use crate::distance::{dot, l2sq, normalize_rows, Metric, Space};
 use crate::error::{bail_arg, Error, Result};
 use crate::io::{Reader, Writer};
@@ -176,6 +177,7 @@ impl IvfPq {
         k: usize,
         nprobe: usize,
         rerank: usize,
+        allow: Option<&Bitset>,
         s: &mut Scratch,
     ) -> Result<Vec<Neighbor>> {
         let Some(pq) = self.pq.as_ref() else {
@@ -228,6 +230,9 @@ impl IvfPq {
             let base = cd;
             let ids = &self.list_ids[c];
             for (code, &id) in self.list_codes[c].chunks_exact(self.m).zip(ids) {
+                if allow.is_some_and(|a| !a.get(id as usize)) {
+                    continue;
+                }
                 let dd = base + adc(&s.table, code);
                 if dd < top.threshold() {
                     top.push(dd, id);
@@ -273,6 +278,11 @@ impl IvfPq {
             },
         );
         self.precomp = pre;
+    }
+
+    /// the raw vector, if `keep_vectors` is on.
+    pub(crate) fn vec(&self, i: u32) -> Option<&[f32]> {
+        self.vectors.as_ref().map(|v| &v[i as usize * self.d..][..self.d])
     }
 
     /// sizes of the inverted lists. a lopsided distribution means slow probes.
@@ -394,7 +404,8 @@ mod tests {
             if ix.metric == Metric::Cosine {
                 crate::distance::normalize(&mut qv);
             }
-            let got: Vec<u32> = ix.search_one(&qv, k, nprobe, rerank, &mut s).unwrap().iter().map(|n| n.id).collect();
+            let got: Vec<u32> =
+                ix.search_one(&qv, k, nprobe, rerank, None, &mut s).unwrap().iter().map(|n| n.id).collect();
             hit += f.search_one(&qv, k).into_sorted().iter().filter(|n| got.contains(&n.id)).count();
         }
         hit as f64 / (nq * k) as f64
@@ -433,7 +444,7 @@ mod tests {
     fn untrained_add_and_search_fail_cleanly() {
         let mut ix = IvfPq::new(8, Metric::L2, 4, 2, false, 0).unwrap();
         assert!(matches!(ix.add(&[0.0; 8]), Err(Error::NotTrained)));
-        assert!(ix.search_one(&[0.0; 8], 1, 1, 0, &mut Scratch::new()).is_err());
+        assert!(ix.search_one(&[0.0; 8], 1, 1, 0, None, &mut Scratch::new()).is_err());
         assert!(ix.train(&[0.0; 8 * 10]).is_err()); // too few points
         assert!(IvfPq::new(10, Metric::L2, 4, 3, false, 0).is_err());
     }

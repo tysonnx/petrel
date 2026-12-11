@@ -11,6 +11,7 @@
 //! can't deadlock. search takes `&self` while add takes `&mut self`, so search
 //! never overlaps a build and reads the links without locking.
 
+use crate::bitset::Bitset;
 use crate::distance::{normalize_rows, Metric, Space};
 use crate::error::{bail_arg, Error, Result};
 use crate::io::{Reader, Writer};
@@ -160,7 +161,7 @@ impl Hnsw {
     }
 
     #[inline(always)]
-    fn vec(&self, i: u32) -> &[f32] {
+    pub(crate) fn vec(&self, i: u32) -> &[f32] {
         &self.vectors[i as usize * self.d..][..self.d]
     }
 
@@ -215,6 +216,10 @@ impl Hnsw {
     }
 
     /// best-first search at one level, keeping `ef` results. returned ascending.
+    ///
+    /// with `allow`, nodes outside it are still walked through (removing them
+    /// would cut the graph into pieces) but never enter the results.
+    #[allow(clippy::too_many_arguments)]
     fn search_layer(
         &self,
         q: &[f32],
@@ -222,15 +227,19 @@ impl Hnsw {
         ef: usize,
         lev: usize,
         locked: bool,
+        allow: Option<&Bitset>,
         s: &mut Scratch,
     ) -> Vec<Neighbor> {
+        let ok = |id: u32| allow.is_none_or(|a| a.get(id as usize));
         s.vis.reset(self.len());
         let mut buf = std::mem::take(&mut s.buf);
         let mut cand: BinaryHeap<Reverse<Neighbor>> = BinaryHeap::with_capacity(ef * 2);
         let mut res: BinaryHeap<Neighbor> = BinaryHeap::with_capacity(ef + 1);
         s.vis.insert(ep.id);
         cand.push(Reverse(ep));
-        res.push(ep);
+        if ok(ep.id) {
+            res.push(ep);
+        }
         while let Some(Reverse(c)) = cand.pop() {
             let worst = res.peek().map_or(f32::INFINITY, |n| n.dist);
             if c.dist > worst && res.len() >= ef {
@@ -250,9 +259,11 @@ impl Hnsw {
                 if res.len() < ef || d < worst {
                     let n = Neighbor { dist: d, id: nb };
                     cand.push(Reverse(n));
-                    res.push(n);
-                    if res.len() > ef {
-                        res.pop();
+                    if ok(nb) {
+                        res.push(n);
+                        if res.len() > ef {
+                            res.pop();
+                        }
                     }
                 }
             }
@@ -335,7 +346,7 @@ impl Hnsw {
 
         for lev in (0..=lq.min(maxl)).rev() {
             let lev = lev as usize;
-            let mut cands = self.search_layer(qv, cur, self.ef_construction, lev, true, s);
+            let mut cands = self.search_layer(qv, cur, self.ef_construction, lev, true, None, s);
             // q can show up if a concurrent insert already linked to it.
             cands.retain(|c| c.id != q);
             if cands.is_empty() {
@@ -423,7 +434,14 @@ impl Hnsw {
         Ok(())
     }
 
-    pub(crate) fn search_one(&self, q: &[f32], k: usize, ef: usize, s: &mut Scratch) -> Vec<Neighbor> {
+    pub(crate) fn search_one(
+        &self,
+        q: &[f32],
+        k: usize,
+        ef: usize,
+        allow: Option<&Bitset>,
+        s: &mut Scratch,
+    ) -> Vec<Neighbor> {
         if self.max_level < 0 || k == 0 {
             return Vec::new();
         }
@@ -433,7 +451,7 @@ impl Hnsw {
             cur = self.greedy(q, cur, lev, false, &mut buf);
         }
         s.buf = buf;
-        let mut res = self.search_layer(q, cur, ef.max(k), 0, false, s);
+        let mut res = self.search_layer(q, cur, ef.max(k), 0, false, allow, s);
         res.truncate(k);
         res
     }
@@ -570,7 +588,7 @@ mod tests {
         let nq = q.len() / d;
         for i in 0..nq {
             let qv = &q[i * d..(i + 1) * d];
-            let got: Vec<u32> = h.search_one(qv, k, ef, &mut s).iter().map(|n| n.id).collect();
+            let got: Vec<u32> = h.search_one(qv, k, ef, None, &mut s).iter().map(|n| n.id).collect();
             for n in f.search_one(qv, k).into_sorted() {
                 if got.contains(&n.id) {
                     hit += 1;
@@ -619,7 +637,7 @@ mod tests {
         let mut s = Scratch::new();
         let mut found = 0;
         for i in 0..n {
-            let r = h.search_one(&x[i * d..(i + 1) * d], 1, 32, &mut s);
+            let r = h.search_one(&x[i * d..(i + 1) * d], 1, 32, None, &mut s);
             if r[0].id == i as u32 {
                 found += 1;
             }
@@ -631,12 +649,12 @@ mod tests {
     fn tiny_and_empty_indexes() {
         let mut h = Hnsw::new(4, Metric::L2, 4, 16, 0).unwrap();
         let mut s = Scratch::new();
-        assert!(h.search_one(&[0.0; 4], 5, 10, &mut s).is_empty());
+        assert!(h.search_one(&[0.0; 4], 5, 10, None, &mut s).is_empty());
         h.add(&[1.0, 0.0, 0.0, 0.0]).unwrap();
-        let r = h.search_one(&[0.0; 4], 5, 10, &mut s);
+        let r = h.search_one(&[0.0; 4], 5, 10, None, &mut s);
         assert_eq!(r.len(), 1);
         h.add(&[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
-        assert_eq!(h.search_one(&[0.0; 4], 5, 10, &mut s).len(), 3);
+        assert_eq!(h.search_one(&[0.0; 4], 5, 10, None, &mut s).len(), 3);
     }
 
     #[test]
